@@ -1,6 +1,6 @@
 const PROVIDER = "genshinsekai"
 const PLUGIN_NAME = "opencode-genshinsekai-auth"
-const PLUGIN_VERSION = "0.1.1"
+const PLUGIN_VERSION = "0.1.2"
 const DEFAULT_API_ORIGIN = "https://api.genshinsekai.pro"
 const DEFAULT_WEB_ORIGIN = "https://genshinsekai.pro"
 const DEFAULT_TIMEOUT_MS = 15_000
@@ -18,8 +18,11 @@ const DEFAULT_VENDOR_HOSTS = new Set([
   "generativelanguage.googleapis.com",
 ])
 
+const IMAGE_GEN_MODEL_RE =
+  /^(?:gpt-image|dall-e|flux(?:\.1)?-|imagen-|qwen-image|z-image|wan[\d.]*-(?:image|t2i)|wanx[\d.]*-t2i)/i
+const MULTIMODAL_IMAGE_MODEL_RE = /^(?:google\/)?gemini.*-image(?:[-_.]|$)/i
 const NON_CHAT_MODEL_RE =
-  /^(?:text-embedding|embedding|bge-|rerank|whisper|tts-|gpt-image|dall-e|flux|midjourney|mj[_-]|suno|kling|sora|veo|imagen|omni-moderation|text-moderation|moderation|audio-|speech-|stable-diffusion|sdxl|cogview|cogvideo|wanx)/i
+  /^(?:text-embedding|embedding|bge-|rerank|whisper|tts-|midjourney|mj[_-]|suno|kling|sora|veo|omni-moderation|text-moderation|moderation|audio-|speech-|stable-diffusion|sdxl|cogview|cogvideo|wanx|wan2\.)/i
 
 const INVALID_AUTH_RE =
   /invalid_api_key|invalid_token|invalid_key|token_expired|api_key_invalid|unauthorized_token|key\s+is\s+invalid|invalid\s+api\s+key|expired\s+api\s+key|token\s+is\s+invalid|revoked|无效的令牌|无效的密钥|令牌已过期|令牌已禁用|令牌不存在|令牌无效|未提供令牌|密钥无效/i
@@ -96,6 +99,8 @@ function accountCacheKey(auth) {
 
 function inferProtocolFromModelId(modelId) {
   const id = String(modelId ?? "").trim()
+  const bare = id.slice(id.lastIndexOf("/") + 1)
+  if (IMAGE_GEN_MODEL_RE.test(bare)) return "image"
   if (/^(?:anthropic\/)?claude(?:[-_.]|$)/i.test(id)) return "anthropic"
   if (/^(?:openai\/)?(?:gpt-5|o3|o4|codex)/i.test(id) || /(?:^|[-_/])codex(?:[-_.]|$)/i.test(id)) {
     return "responses"
@@ -106,6 +111,7 @@ function inferProtocolFromModelId(modelId) {
 
 function normalizeProtocol(protocol, modelId) {
   const p = String(protocol ?? "").trim().toLowerCase()
+  if (p === "image" || p === "image-generation" || p === "images") return "image"
   if (p === "anthropic" || p === "claude" || p === "messages") return "anthropic"
   if (p === "responses" || p === "openai-responses" || p === "codex") return "responses"
   if (p === "gemini" || p === "google") return "gemini"
@@ -117,6 +123,9 @@ function normalizeProtocol(protocol, modelId) {
 
 function protocolEndpoint(protocol, apiOrigin) {
   switch (protocol) {
+    case "image":
+      // Magpie routes @ai-sdk/openai to Responses, which excludes Images API models.
+      return { protocol: "image", npm: "@ai-sdk/openai-compatible", url: `${apiOrigin}/v1` }
     case "anthropic":
       return { protocol: "anthropic", npm: "@ai-sdk/anthropic", url: `${apiOrigin}/v1` }
     case "responses":
@@ -131,7 +140,8 @@ function protocolEndpoint(protocol, apiOrigin) {
 function isNonChatModel(modelId) {
   const id = String(modelId ?? "").trim()
   if (!id) return true
-  const bare = id.includes("/") ? id.slice(id.lastIndexOf("/") + 1) : id
+  const bare = id.slice(id.lastIndexOf("/") + 1)
+  if (IMAGE_GEN_MODEL_RE.test(bare)) return false
   return NON_CHAT_MODEL_RE.test(id) || NON_CHAT_MODEL_RE.test(bare)
 }
 
@@ -273,7 +283,13 @@ function mapMagpieModel(m, apiOrigin) {
   const id = String(m?.id ?? "").trim()
   if (!id) return null
   const protocol = normalizeProtocol(m.protocol, id)
-  const ep = protocolEndpoint(protocol, apiOrigin)
+  const isImageOnly = protocol === "image" || String(m.kind ?? "").trim().toLowerCase() === "image"
+  const imageOutput =
+    isImageOnly ||
+    m.image_output === true ||
+    (Array.isArray(m.modalities?.output) && m.modalities.output.includes("image")) ||
+    MULTIMODAL_IMAGE_MODEL_RE.test(id)
+  const ep = protocolEndpoint(isImageOnly ? "image" : protocol, apiOrigin)
   const isFree = m.free === true
 
   let rate
@@ -308,21 +324,21 @@ function mapMagpieModel(m, apiOrigin) {
       ? Number(m.max_output_tokens)
       : inferOutputLimit(id)
 
-  const reasoning = typeof m.reasoning === "boolean" ? m.reasoning : inferReasoning(id)
+  const reasoning =
+    typeof m.reasoning === "boolean" ? m.reasoning : !isImageOnly && inferReasoning(id)
   const toolcall =
     typeof m.tool_call === "boolean"
       ? m.tool_call
       : typeof m.toolcall === "boolean"
         ? m.toolcall
-        : true
+        : !isImageOnly
   const vision =
     typeof m.vision === "boolean"
       ? m.vision
       : typeof m.image_input === "boolean"
         ? m.image_input
-        : Array.isArray(m.modalities?.input)
-          ? m.modalities.input.includes("image")
-          : inferVision(id)
+        : isImageOnly ||
+          (Array.isArray(m.modalities?.input) ? m.modalities.input.includes("image") : inferVision(id))
 
   let cost
   const inputPrice = m.input_usd_per_m ?? m.cost?.input
@@ -366,14 +382,14 @@ function mapMagpieModel(m, apiOrigin) {
     tool_call: toolcall,
     modalities: {
       input: vision ? ["text", "image"] : ["text"],
-      output: ["text"],
+      output: isImageOnly ? ["image"] : imageOutput ? ["text", "image"] : ["text"],
     },
     capabilities: {
       reasoning,
       toolcall,
       attachment: vision,
       input: { text: true, image: vision },
-      output: { text: true },
+      output: imageOutput ? { text: !isImageOnly, image: true } : { text: true },
     },
     status: typeof m.status === "string" && m.status ? m.status : "active",
   }
@@ -383,7 +399,7 @@ function mapMagpieModel(m, apiOrigin) {
   if (rateWas !== undefined) entry.rateWas = rateWas
   if (tag !== undefined) entry.tag = tag
   if (cost !== undefined) entry.cost = cost
-  if (variants !== undefined) entry.variants = variants
+  if (variants !== undefined && (!isImageOnly || reasoning)) entry.variants = variants
   if (m.search_tool === true || m.searchTool === true) entry.searchTool = true
   if (Array.isArray(m.service_tiers) && m.service_tiers.length > 0) {
     entry.serviceTiers = m.service_tiers.map(String)
