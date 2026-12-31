@@ -38,8 +38,8 @@ describe("module exports & package contract", () => {
     const iconBytes = new Uint8Array(await Bun.file(new URL("./icon.png", import.meta.url)).arrayBuffer())
     const expectedIconUri = `data:image/png;base64,${Buffer.from(iconBytes).toString("base64")}`
     expect(pkg.name).toBe("opencode-genshinsekai-auth")
-    expect(pkg.version).toBe("0.1.1")
-    expect(_internal.PLUGIN_VERSION).toBe("0.1.1")
+    expect(pkg.version).toBe("0.1.2")
+    expect(_internal.PLUGIN_VERSION).toBe(pkg.version)
     expect(pkg.main).toBe("./index.mjs")
     expect(pkg.exports["."]).toBe("./index.mjs")
     expect(pkg.exports["./server"]).toBe("./index.mjs")
@@ -104,7 +104,7 @@ describe("oauth device code sign-in", () => {
         startSeq++
         const body = await req.json()
         expect(body.client).toBe("opencode-genshinsekai-auth")
-        expect(body.version).toBe("0.1.1")
+        expect(body.version).toBe(_internal.PLUGIN_VERSION)
         return Response.json({
           success: true,
           data: {
@@ -521,7 +521,90 @@ describe("provider.models", () => {
     expect(models["deepseek-chat"].variants).toBeUndefined()
   })
 
-  test("falls back to /v1/models on 404, infers protocols and filters non-chat models", async () => {
+  test("maps dedicated and multimodal image models from /v1/magpie/models", async () => {
+    const imageIds = ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "custom-painter-v1"]
+    const { origin } = startMockServer((req) => {
+      if (new URL(req.url).pathname !== "/v1/magpie/models") return new Response(null, { status: 404 })
+      return Response.json({
+        data: {
+          models: [
+            ...imageIds.map((id) => ({
+              id,
+              protocol: "image",
+              kind: "image",
+              image_output: true,
+              rate_text: "x0.45",
+              input_usd_per_m: 33.75,
+              output_usd_per_m: 67.5,
+            })),
+            { id: "gemini-2.5-flash-image", protocol: "gemini", image_output: true },
+          ],
+        },
+      })
+    })
+    const hooks = await GenshinsekaiAuthPlugin({}, { apiBase: origin })
+    const models = await hooks.provider.models({ models: {} }, { auth: { type: "api", key: "sk-test" } })
+
+    for (const id of imageIds) {
+      const model = models[id]
+      expect(model.api).toEqual({ id, npm: "@ai-sdk/openai-compatible", url: `${origin}/v1` })
+      expect(model.modalities).toEqual({ input: ["text", "image"], output: ["image"] })
+      expect(model.capabilities).toEqual({
+        reasoning: false,
+        toolcall: false,
+        attachment: true,
+        input: { text: true, image: true },
+        output: { text: false, image: true },
+      })
+      expect(model.reasoning).toBe(false)
+      expect(model.tool_call).toBe(false)
+      expect(model.variants).toBeUndefined()
+      expect(model.serves).toBeUndefined()
+      expect(model.rate).toBe("x0.45")
+      expect(model.cost).toEqual({ input: 33.75, output: 67.5 })
+    }
+
+    const gemini = models["gemini-2.5-flash-image"]
+    expect(gemini.api.npm).toBe("@ai-sdk/google")
+    expect(gemini.modalities.output).toEqual(["text", "image"])
+    expect(gemini.capabilities.output).toEqual({ text: true, image: true })
+  })
+
+  test("honors explicit image capabilities, protocol aliases and output hints", () => {
+    const map = (fields) =>
+      _internal.mapMagpieModel({ id: "custom-painter-v1", ...fields }, "https://api.example.test")
+    for (const protocol of ["image", "images", "image-generation"]) {
+      const model = map({ protocol, image_input: false, reasoning_levels: ["high"] })
+      expect(model.modalities).toEqual({ input: ["text"], output: ["image"] })
+      expect(model.capabilities.attachment).toBe(false)
+      expect(model.variants).toBeUndefined()
+    }
+    const custom = map({ kind: " IMAGE ", reasoning: true, toolcall: true, vision: false })
+    expect(custom.capabilities.output).toEqual({ text: false, image: true })
+    expect(custom.capabilities.input.image).toBe(false)
+    expect(custom.reasoning).toBe(true)
+    expect(custom.tool_call).toBe(true)
+    expect(custom.variants.high).toEqual({})
+    for (const hint of [{ image_output: true }, { modalities: { output: ["image"] } }]) {
+      expect(map(hint).modalities.output).toEqual(["text", "image"])
+    }
+  })
+
+  test("falls back to /v1/models on 404 and retains chat and image models", async () => {
+    const imageIds = [
+      "gpt-image-1",
+      "gpt-image-2.6-flare",
+      "codex/gpt-image-2.6-sunburst",
+      "dall-e-3",
+      "flux-pro",
+      "flux.1-dev",
+      "imagen-3",
+      "qwen-image",
+      "z-image",
+      "wan2.6-image",
+      "wan2.5-t2i-preview",
+      "wanx2.1-t2i-turbo",
+    ]
     const { origin } = startMockServer(async (req) => {
       const url = new URL(req.url)
       if (url.pathname === "/v1/magpie/models") {
@@ -538,9 +621,11 @@ describe("provider.models", () => {
             { id: "text-embedding-3-large" },
             { id: "whisper-1" },
             { id: "tts-1" },
-            { id: "gpt-image-1" },
-            { id: "dall-e-3" },
-            { id: "flux-pro" },
+            ...imageIds.map((id) => ({ id })),
+            { id: "google/gemini-2.5-flash-image-preview" },
+            { id: "wanx-v1" },
+            { id: "wan2.1-t2v" },
+            { id: "sora-2" },
             { id: "midjourney-v6" },
             { id: "bge-reranker-v2" },
           ],
@@ -556,12 +641,19 @@ describe("provider.models", () => {
     )
 
     expect(Object.keys(models).sort()).toEqual([
+      ...imageIds,
+      "google/gemini-2.5-flash-image-preview",
       "claude-sonnet-4-5",
       "deepseek-chat",
       "gemini-2.5-flash",
       "gpt-5.1-codex",
       "o4-mini",
-    ])
+    ].sort())
+    for (const id of imageIds) {
+      expect(models[id].api.npm).toBe("@ai-sdk/openai-compatible")
+      expect(models[id].modalities.output).toEqual(["image"])
+    }
+    expect(models["google/gemini-2.5-flash-image-preview"].modalities.output).toEqual(["text", "image"])
     expect(models["claude-sonnet-4-5"].api.npm).toBe("@ai-sdk/anthropic")
     expect(models["gpt-5.1-codex"].api.npm).toBe("@ai-sdk/openai")
     expect(models["o4-mini"].api.npm).toBe("@ai-sdk/openai")
@@ -588,6 +680,47 @@ describe("provider.models", () => {
 })
 
 describe("loader.fetch multi-protocol routing & X-Magpie-Sign-In protection", () => {
+  test("forwards Images API JSON and multipart bytes with the account key", async () => {
+    const received = []
+    const { origin } = startMockServer(async (req) => {
+      received.push({
+        path: new URL(req.url).pathname,
+        method: req.method,
+        auth: req.headers.get("authorization"),
+        type: req.headers.get("content-type"),
+        body: Buffer.from(await req.arrayBuffer()),
+      })
+      return Response.json({ data: [] })
+    })
+    const hooks = await GenshinsekaiAuthPlugin({}, { apiBase: origin })
+    const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "sk-test-codex" }))
+    const json = JSON.stringify({ model: "gpt-image-2.6-flare", prompt: "a red apple" })
+    const form = new FormData()
+    form.set("model", "gpt-image-2.6-sunburst")
+    form.set("prompt", "turn it blue")
+    form.set("image", Bun.file(new URL("./icon.png", import.meta.url)), "reference.png")
+    const multipart = new Response(form)
+    const type = multipart.headers.get("content-type")
+    const bytes = Buffer.from(await multipart.arrayBuffer())
+    expect(type).toContain("multipart/form-data; boundary=")
+
+    await loaded.fetch(`${origin}/v1/images/generations`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer stale" },
+      body: json,
+    })
+    await loaded.fetch(`${origin}/v1/images/edits`, {
+      method: "POST",
+      headers: { "content-type": type },
+      body: bytes,
+    })
+    const common = { method: "POST", auth: "Bearer sk-test-codex" }
+    expect(received).toEqual([
+      { ...common, path: "/v1/images/generations", type: "application/json", body: Buffer.from(json) },
+      { ...common, path: "/v1/images/edits", type, body: bytes },
+    ])
+  })
+
   test("preserves 4 protocol paths, fixes /v1 Gemini path + strips fake ?key=, syncs auth headers", async () => {
     const received = []
     const { origin } = startMockServer(async (req) => {
